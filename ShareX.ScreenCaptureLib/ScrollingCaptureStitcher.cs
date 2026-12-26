@@ -285,15 +285,12 @@ namespace ShareX.ScreenCaptureLib
                 bool hasAbove = y >= offset;
                 bool hasBelow = y + offset < frameHeight;
 
-                if (!hasAbove && !hasBelow)
-                {
-                    continue;
-                }
-
                 for (int i = y * columns; i < (y + 1) * columns; i++)
                 {
-                    if (current[i] == previous[i] && (!hasAbove || previous[i] != current[i - offset * columns]) &&
-                        (!hasBelow || current[i] != previous[i + offset * columns]))
+                    // It is where it was, but content that scrolled should have come from below or gone up. Either is enough, because
+                    // a plain overlay that is taller than the scroll distance looks like scrolled content in the other direction.
+                    if (current[i] == previous[i] && ((hasAbove && previous[i] != current[i - offset * columns]) ||
+                        (hasBelow && current[i] != previous[i + offset * columns])))
                     {
                         overlay[y]++;
                     }
