@@ -62,6 +62,9 @@ namespace ShareX.ScreenCaptureLib
 
     internal class ScrollingCaptureManager : IDisposable
     {
+        // A page can stand still for a moment while it loads more content, so the end is only assumed after a few attempts to scroll.
+        private const int MaxStillFrames = 3;
+
         public ScrollingCaptureOptions Options { get; private set; }
         public SKBitmap? Result { get; private set; }
         public bool IsCapturing { get; private set; }
@@ -77,7 +80,7 @@ namespace ShareX.ScreenCaptureLib
         private SKBitmap? previousScreenshot;
         private bool stopRequested;
         private ScrollingCaptureStatus status;
-        private int bestMatchCount, bestMatchIndex, bestIgnoreBottomOffset;
+        private readonly ScrollingCaptureStitcher stitcher = new ScrollingCaptureStitcher();
         private PlatformWindow? selectedWindow;
         private Rectangle selectedRectangle;
         private readonly RegionCaptureOptions? regionCaptureOptions;
@@ -159,9 +162,6 @@ namespace ShareX.ScreenCaptureLib
                 stopRequested = false;
                 status = ScrollingCaptureStatus.Failed;
                 FailureReason = null;
-                bestMatchCount = 0;
-                bestMatchIndex = 0;
-                bestIgnoreBottomOffset = 0;
                 Reset();
 
                 CancellationToken cancellationToken = lifetime.Token;
@@ -196,6 +196,8 @@ namespace ShareX.ScreenCaptureLib
                         await host.Delay(Options.ScrollDelay, cancellationToken);
                     }
 
+                    int stillFrames = 0;
+
                     while (!stopRequested)
                     {
                         if (!CheckPrerequisites())
@@ -205,7 +207,9 @@ namespace ShareX.ScreenCaptureLib
 
                         lastScreenshot = await host.CaptureAsync(selectedRectangle);
 
-                        if (stopRequested || CompareLastTwoImages())
+                        bool isStill = CompareLastTwoImages();
+
+                        if (stopRequested || (isStill && stillFrames + 1 >= MaxStillFrames))
                         {
                             break;
                         }
@@ -241,19 +245,23 @@ namespace ShareX.ScreenCaptureLib
 
                         Stopwatch timer = Stopwatch.StartNew();
 
-                        if (lastScreenshot != null)
+                        if (lastScreenshot != null && !isStill)
                         {
-                            SKBitmap? newResult = await CombineImagesAsync(Result, lastScreenshot);
+                            ScrollingCaptureStitchResult stitchResult = await CombineImagesAsync(lastScreenshot);
 
-                            if (newResult != null)
-                            {
-                                Result?.Dispose();
-                                Result = newResult;
-                            }
-                            else
+                            if (stitchResult == ScrollingCaptureStitchResult.NoMatch)
                             {
                                 break;
                             }
+
+                            isStill = stitchResult == ScrollingCaptureStitchResult.NotMoved;
+                        }
+
+                        stillFrames = isStill ? stillFrames + 1 : 0;
+
+                        if (stillFrames >= MaxStillFrames)
+                        {
+                            break;
                         }
 
                         if (stopRequested)
@@ -331,142 +339,40 @@ namespace ShareX.ScreenCaptureLib
             return false;
         }
 
-        private Task<SKBitmap?> CombineImagesAsync(SKBitmap? result, SKBitmap currentImage)
+        private Task<ScrollingCaptureStitchResult> CombineImagesAsync(SKBitmap currentImage)
         {
-            return Task.Run(() => CombineImages(result, currentImage));
+            return Task.Run(() => CombineImages(currentImage));
         }
 
-        private SKBitmap? CombineImages(SKBitmap? result, SKBitmap currentImage)
+        private ScrollingCaptureStitchResult CombineImages(SKBitmap currentImage)
         {
-            if (result == null)
+            if (Result == null)
             {
+                Result = stitcher.Start(currentImage, Options.AutoIgnoreBottomEdge);
                 status = ScrollingCaptureStatus.Successful;
 
-                return currentImage.Copy();
+                return ScrollingCaptureStitchResult.Appended;
             }
 
-            // Rows of both images are addressed with the result's stride below. Each capture is clipped to the current screen, so
-            // a display that changes size mid-capture gives a frame that cannot be stitched on, and comparing it would read past
-            // its pixel buffer. It is treated like a frame with no match: the capture ends with what it has.
-            if (currentImage.Width != result.Width || currentImage.Height > result.Height)
+            ScrollingCaptureStitchResult stitchResult = stitcher.Append(Result, currentImage, out SKBitmap? newResult);
+
+            if (newResult != null)
             {
-                status = ScrollingCaptureStatus.Failed;
-
-                return null;
+                Result.Dispose();
+                Result = newResult;
             }
 
-            int matchCount = 0;
-            int matchIndex = 0;
-            int matchLimit = currentImage.Height / 2;
-
-            int ignoreSideOffset = Math.Max(50, currentImage.Width / 20);
-            ignoreSideOffset = Math.Min(ignoreSideOffset, currentImage.Width / 3);
-
-            Rectangle rect = new Rectangle(ignoreSideOffset, result.Height - currentImage.Height, currentImage.Width - ignoreSideOffset * 2, currentImage.Height);
-
-            // Both bitmaps are 32 bit BGRA captures of the same width, so rows compare byte for byte.
-            int pixelSize = result.BytesPerPixel;
-            int rowStart = pixelSize * ignoreSideOffset;
-            int compareLength = pixelSize * rect.Width;
-
-            bool RowsEqual(int resultRow, int currentRow) =>
-                result.GetPixelSpan().Slice(rowStart + resultRow * result.RowBytes, compareLength)
-                    .SequenceEqual(currentImage.GetPixelSpan().Slice(rowStart + currentRow * currentImage.RowBytes, compareLength));
-
-            int ignoreBottomOffsetMax = currentImage.Height / 3;
-            int ignoreBottomOffset = Math.Max(50, currentImage.Height / 10);
-
-            if (Options.AutoIgnoreBottomEdge)
+            if (stitchResult == ScrollingCaptureStitchResult.Guessed)
             {
-                for (int i = 0; i <= ignoreBottomOffsetMax; i++)
-                {
-                    if (!RowsEqual(result.Height - 1 - i, currentImage.Height - 1 - i))
-                    {
-                        ignoreBottomOffset += i;
-                        break;
-                    }
-                }
-
-                ignoreBottomOffset = Math.Max(ignoreBottomOffset, bestIgnoreBottomOffset);
+                status = ScrollingCaptureStatus.PartiallySuccessful;
             }
-
-            ignoreBottomOffset = Math.Min(ignoreBottomOffset, ignoreBottomOffsetMax);
-
-            int rectBottom = rect.Bottom - ignoreBottomOffset - 1;
-
-            for (int currentImageY = currentImage.Height - 1; currentImageY >= 0 && matchCount < matchLimit; currentImageY--)
+            else if (stitchResult == ScrollingCaptureStitchResult.NoMatch)
             {
-                int currentMatchCount = 0;
-
-                for (int y = 0; currentImageY - y >= 0 && currentMatchCount < matchLimit; y++)
-                {
-                    if (RowsEqual(rectBottom - y, currentImageY - y))
-                    {
-                        currentMatchCount++;
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-
-                if (currentMatchCount > matchCount)
-                {
-                    matchCount = currentMatchCount;
-                    matchIndex = currentImageY;
-                }
+                // The capture ends with what it has.
+                status = Result.Height > currentImage.Height ? ScrollingCaptureStatus.PartiallySuccessful : ScrollingCaptureStatus.Failed;
             }
 
-            bool bestGuess = false;
-
-            if (matchCount == 0 && bestMatchCount > 0)
-            {
-                matchCount = bestMatchCount;
-                matchIndex = bestMatchIndex;
-                ignoreBottomOffset = bestIgnoreBottomOffset;
-                bestGuess = true;
-            }
-
-            if (matchCount > 0)
-            {
-                int matchHeight = currentImage.Height - matchIndex - 1;
-
-                if (matchHeight > 0)
-                {
-                    if (matchCount > bestMatchCount)
-                    {
-                        bestMatchCount = matchCount;
-                        bestMatchIndex = matchIndex;
-                        bestIgnoreBottomOffset = ignoreBottomOffset;
-                    }
-
-                    SKBitmap newResult = new SKBitmap(new SKImageInfo(result.Width, result.Height - ignoreBottomOffset + matchHeight, result.ColorType, result.AlphaType));
-
-                    using (SKCanvas canvas = new SKCanvas(newResult))
-                    using (SKPaint paint = new SKPaint { BlendMode = SKBlendMode.Src })
-                    {
-                        SKRect top = SKRect.Create(0, 0, result.Width, result.Height - ignoreBottomOffset);
-                        canvas.DrawBitmap(result, top, top, paint);
-                        canvas.DrawBitmap(currentImage, SKRect.Create(0, matchIndex + 1, currentImage.Width, matchHeight),
-                            SKRect.Create(0, result.Height - ignoreBottomOffset, currentImage.Width, matchHeight), paint);
-                    }
-
-                    if (bestGuess)
-                    {
-                        status = ScrollingCaptureStatus.PartiallySuccessful;
-                    }
-                    else if (status != ScrollingCaptureStatus.PartiallySuccessful)
-                    {
-                        status = ScrollingCaptureStatus.Successful;
-                    }
-
-                    return newResult;
-                }
-            }
-
-            status = ScrollingCaptureStatus.Failed;
-
-            return null;
+            return stitchResult;
         }
     }
 }
