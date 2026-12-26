@@ -141,6 +141,10 @@ public partial class ScrollingCaptureWindow : Window
             {
                 await CaptureSelectedWindowAsync();
             }
+            else if (_service.Options.AutoUpload)
+            {
+                Close();
+            }
             else
             {
                 StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Selection_cancelled;
@@ -170,9 +174,12 @@ public partial class ScrollingCaptureWindow : Window
         StatusIcon.Icon = AppIcons.Loading;
         StatusIcon.Foreground = Brushes.DodgerBlue;
 
+        ScrollingCaptureStatus status = ScrollingCaptureStatus.Failed;
+        bool showWindow = true;
+
         try
         {
-            ScrollingCaptureStatus status = await _service.StartCaptureAsync();
+            status = await _service.StartCaptureAsync();
             SetStatus(status);
             _playNotificationSound?.Invoke();
         }
@@ -186,8 +193,15 @@ public partial class ScrollingCaptureWindow : Window
         finally
         {
             SetCaptureControlsEnabled(true);
-            LoadImage(_service.Result);
-            RestoreAndActivate();
+
+            // With automatic upload/save the result goes straight to the after capture tasks, like other captures, so the window is only needed when it failed.
+            showWindow = !_service.Options.AutoUpload || _service.Result == null || status == ScrollingCaptureStatus.Failed;
+
+            if (showWindow)
+            {
+                LoadImage(_service.Result);
+                RestoreAndActivate();
+            }
         }
 
         if (_service.Options.AutoUpload)
@@ -195,7 +209,7 @@ public partial class ScrollingCaptureWindow : Window
             UploadResult();
         }
 
-        if (_closeRequested)
+        if (_closeRequested || !showWindow)
         {
             Close();
         }
