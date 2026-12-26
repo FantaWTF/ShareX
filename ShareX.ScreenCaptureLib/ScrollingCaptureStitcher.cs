@@ -54,6 +54,7 @@ namespace ShareX.ScreenCaptureLib
         private const int MaxSegmentsPerRow = 96;
         private const int MinVotes = 12;
         private const double MinShare = 0.1;
+        private const double ClearShare = 0.5;
         private const int MaxConsecutiveGuesses = 8;
         private const int OverlayPadding = 16;
 
@@ -93,8 +94,7 @@ namespace ShareX.ScreenCaptureLib
 
             if (notMoved)
             {
-                previousSegments = segments;
-
+                // The next frame is compared with the last one that was joined, so nothing is lost if it did move a little.
                 return ScrollingCaptureStitchResult.NotMoved;
             }
 
@@ -193,7 +193,13 @@ namespace ShareX.ScreenCaptureLib
                 }
             }
 
-            if (bestShare >= MinShare && CountContradictions(previous, current, bestOffset) <= votes[bestOffset] * 5L)
+            // Content that scrolled agrees on its distance. Next to a video it still gets far more votes there than at any other distance.
+            // With few votes, the content that stayed in place must not speak against it, because that is the end of the page with some animation.
+            int[] sortedVotes = (int[])votes.Clone();
+            Array.Sort(sortedVotes);
+            bool isClear = bestShare >= ClearShare || votes[bestOffset] >= sortedVotes[sortedVotes.Length / 2] * 20L + current.Length / 500;
+
+            if (isClear || (bestShare >= MinShare && CountContradictions(previous, current, bestOffset) <= votes[bestOffset] * 5L))
             {
                 notMoved = false;
 
@@ -248,16 +254,21 @@ namespace ShareX.ScreenCaptureLib
             long[] cost = new long[maxSeam + 1];
             long lowestCost = long.MaxValue;
 
+            // A higher seam keeps fewer rows of the previous frame, so the seams are only comparable over the same number of rows of the result:
+            // the rows of the previous frame down to the seam, and after them the rows that every later frame adds at this seam.
+            long comparedRows = frameHeight * 2L;
+
             for (int seam = 0; seam <= maxSeam; seam++)
             {
                 int end = seam + offset;
+                long previousOverlay = overlaySum[end] - overlaySum[lastSeam];
+                long addedOverlay = overlaySum[end] - overlaySum[seam];
 
-                // Rows of the previous frame that stay in the result, and rows of this frame that will.
-                cost[seam] = overlaySum[end] - overlaySum[Math.Min(lastSeam, end)] + overlaySum[end] - overlaySum[seam];
+                cost[seam] = previousOverlay + addedOverlay * (comparedRows - (end - lastSeam)) / offset;
                 lowestCost = Math.Min(lowestCost, cost[seam]);
             }
 
-            long acceptedCost = lowestCost + (long)offset * segmentsPerRow / 100;
+            long acceptedCost = lowestCost + comparedRows * segmentsPerRow / 1000;
 
             for (int distance = 0; distance <= maxSeam; distance++)
             {
@@ -279,46 +290,46 @@ namespace ShareX.ScreenCaptureLib
         private long[] GetOverlaySum(ulong[] previous, ulong[] current, int offset)
         {
             int columns = segmentsPerRow;
+            int distance = offset * columns;
             int[] overlay = new int[frameHeight];
+            bool[] isOverlay = new bool[current.Length];
 
-            for (int y = 0; y < frameHeight; y++)
+            // Content that scrolled was further down in the previous frame, and what was here before is now further up. A segment that is where it
+            // was, and is found in neither of those places, belongs to an overlay.
+            for (int i = 0; i < current.Length; i++)
             {
-                bool hasAbove = y >= offset;
-                bool hasBelow = y + offset < frameHeight;
+                bool hasAbove = i >= distance;
+                bool hasBelow = i + distance < current.Length;
 
-                for (int i = y * columns; i < (y + 1) * columns; i++)
-                {
-                    // It is where it was, but content that scrolled should have come from below or gone up. Either is enough, because
-                    // a plain overlay that is taller than the scroll distance looks like scrolled content in the other direction.
-                    if (current[i] == previous[i] && ((hasAbove && previous[i] != current[i - offset * columns]) ||
-                        (hasBelow && current[i] != previous[i + offset * columns])))
-                    {
-                        overlay[y]++;
-                    }
-                }
+                isOverlay[i] = current[i] == previous[i] && (hasAbove || hasBelow) &&
+                    (!hasAbove || previous[i] != current[i - distance]) && (!hasBelow || current[i] != previous[i + distance]);
             }
 
-            // Something that covers the full height, such as a fixed sidebar, cannot be avoided and should not affect the seam.
-            int[] sorted = (int[])overlay.Clone();
-            Array.Sort(sorted);
-            int unavoidable = sorted[sorted.Length / 10];
+            for (int i = 0; i < current.Length; i++)
+            {
+                // A plain overlay that is taller than the distance is found in one of the places, so the other one is enough,
+                // unless that place is covered by an overlay itself.
+                if (isOverlay[i] || (current[i] == previous[i] &&
+                    ((i >= distance && previous[i] != current[i - distance] && !isOverlay[i - distance]) ||
+                    (i + distance < current.Length && current[i] != previous[i + distance] && !isOverlay[i + distance]))))
+                {
+                    overlay[i / columns]++;
+                }
+            }
 
             long[] sum = new long[frameHeight + 1];
 
             for (int y = 0; y < frameHeight; y++)
             {
-                int rowOverlay = overlay[y];
+                int rowOverlay = 0;
 
                 // Overlays usually have a shadow or a border without detail, so keep some distance to them.
                 for (int near = Math.Max(0, y - OverlayPadding); near <= Math.Min(frameHeight - 1, y + OverlayPadding); near++)
                 {
-                    if (overlay[near] > unavoidable + 1)
-                    {
-                        rowOverlay = Math.Max(rowOverlay, overlay[near]);
-                    }
+                    rowOverlay = Math.Max(rowOverlay, overlay[near]);
                 }
 
-                sum[y + 1] = sum[y] + Math.Max(0, rowOverlay - unavoidable);
+                sum[y + 1] = sum[y] + rowOverlay;
             }
 
             return sum;

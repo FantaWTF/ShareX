@@ -226,6 +226,48 @@ public sealed class ScrollingCaptureStitchingTests
     }
 
     [Fact]
+    public async Task FixedBackgroundDoesNotEndTheCaptureOrRepeatTheHeader()
+    {
+        const int contentWidth = 220, headerHeight = 50, flatHeight = 60;
+        using SKBitmap page = CreateTextPage();
+        using SKBitmap background = new SKBitmap(new SKImageInfo(ViewWidth - contentWidth, ViewHeight, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using SKPaint headerPaint = new SKPaint { Color = HeaderColor };
+
+        // A picture that is plain at the top and has detail further down.
+        using (SKCanvas canvas = new SKCanvas(background))
+        using (SKPaint paint = new SKPaint())
+        {
+            Random random = new Random(1);
+            canvas.Clear(SKColors.DarkSlateGray);
+
+            for (int y = headerHeight + flatHeight; y < ViewHeight; y++)
+            {
+                for (int x = 0; x < background.Width; x += 12)
+                {
+                    paint.Color = new SKColor((uint)random.Next() | 0xFF000000);
+                    canvas.DrawRect(x, y, 12, 1, paint);
+                }
+            }
+        }
+
+        var (status, result) = await CaptureAsync(new PageHost(page)
+        {
+            DrawOver = (canvas, _, _) =>
+            {
+                canvas.DrawBitmap(background, contentWidth, 0);
+                canvas.DrawRect(0, 0, ViewWidth, headerHeight, headerPaint);
+            }
+        });
+
+        using (result)
+        {
+            Assert.Equal(ScrollingCaptureStatus.Successful, status);
+            Assert.Equal(PageHeight, result.Height);
+            AssertSamePixels(page, result, 0, headerHeight, contentWidth, PageHeight);
+        }
+    }
+
+    [Fact]
     public async Task AnimationsDoNotEndTheCapture()
     {
         using SKBitmap page = CreateTextPage();
