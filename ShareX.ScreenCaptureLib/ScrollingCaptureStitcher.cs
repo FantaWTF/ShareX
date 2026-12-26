@@ -27,7 +27,10 @@
 
 using SkiaSharp;
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace ShareX.ScreenCaptureLib
@@ -56,9 +59,17 @@ namespace ShareX.ScreenCaptureLib
         private const double MinShare = 0.1;
         private const double ClearShare = 0.5;
         private const int MaxConsecutiveGuesses = 8;
+        private const int BlockHeight = 12;
         private const int OverlayPadding = 16;
+        private const int OverlayFrames = 4;
+        private const int BackgroundFrames = 10;
+        private const int OverlayWeight = 8;
+        private const int BarWeight = 8;
 
         private ulong[] previousSegments = [];
+        private byte[] stillFrames = [];
+        private bool[] isOverlay = [];
+        private bool[] hasScrolled = [];
         private int frameWidth, frameHeight, segmentsPerRow;
         private int lastOffset, lastSeam, consecutiveGuesses;
         private bool avoidOverlays;
@@ -73,6 +84,9 @@ namespace ShareX.ScreenCaptureLib
             lastSeam = 0;
             consecutiveGuesses = 0;
             previousSegments = ReadSegments(frame);
+            stillFrames = new byte[previousSegments.Length];
+            isOverlay = new bool[previousSegments.Length];
+            hasScrolled = new bool[previousSegments.Length];
 
             return frame.Copy();
         }
@@ -137,31 +151,38 @@ namespace ShareX.ScreenCaptureLib
         /// <summary>Returns how many pixels the content moved up between two frames, or 0 when that is unknown.</summary>
         private int FindScrollOffset(ulong[] previous, ulong[] current, out bool notMoved)
         {
+            notMoved = false;
+            int blockOffset = FindScrollOffsetFromBlocks(previous, current, out bool isCertain);
+
+            if (isCertain)
+            {
+                return blockOffset;
+            }
+
             int columns = segmentsPerRow;
             int equalSegments = 0;
 
             // Only segments that changed since the previous frame and differ from the row above say anything about the distance.
             // Everything else is set to 0, which no real segment has, so it never gets a vote.
             ulong[] voters = new ulong[current.Length];
+
+            for (int i = 0; i < current.Length; i++)
+            {
+                if (current[i] == previous[i])
+                {
+                    equalSegments++;
+                }
+                else if (i >= columns && current[i] != current[i - columns])
+                {
+                    voters[i] = current[i];
+                }
+            }
+
             int[] votersAbove = new int[frameHeight + 1];
-            int votersCount = 0;
 
             for (int y = 0; y < frameHeight; y++)
             {
-                for (int i = y * columns; i < (y + 1) * columns; i++)
-                {
-                    if (current[i] == previous[i])
-                    {
-                        equalSegments++;
-                    }
-                    else if (y > 0 && current[i] != current[i - columns])
-                    {
-                        voters[i] = current[i];
-                        votersCount++;
-                    }
-                }
-
-                votersAbove[y + 1] = votersCount;
+                votersAbove[y + 1] = votersAbove[y] + columns - voters.AsSpan(y * columns, columns).Count(0UL);
             }
 
             int maxOffset = frameHeight - Math.Max(1, frameHeight / 10);
@@ -197,11 +218,14 @@ namespace ShareX.ScreenCaptureLib
             // With few votes, the content that stayed in place must not speak against it, because that is the end of the page with some animation.
             int[] sortedVotes = (int[])votes.Clone();
             Array.Sort(sortedVotes);
-            bool isClear = bestShare >= ClearShare || votes[bestOffset] >= sortedVotes[sortedVotes.Length / 2] * 20L + current.Length / 500;
+            bool isClear = votes[bestOffset] >= current.Length / 500 && (bestShare >= ClearShare || votes[bestOffset] >= sortedVotes[sortedVotes.Length / 2] * 20L);
 
             if (isClear || (bestShare >= MinShare && CountContradictions(previous, current, bestOffset) <= votes[bestOffset] * 5L))
             {
-                notMoved = false;
+                if (blockOffset > 0)
+                {
+                    return blockOffset;
+                }
 
                 // The scroll step is usually the same every time, so prefer the previous distance when it fits equally well.
                 if (lastOffset > 0 && lastOffset <= maxOffset && votes[lastOffset] >= requiredVotes && GetShare(lastOffset) >= bestShare * 0.995)
@@ -219,7 +243,104 @@ namespace ShareX.ScreenCaptureLib
             return 0;
         }
 
-        /// <summary>Counts the segments with detail that stayed in place although the content is assumed to have moved.</summary>
+        /// <summary>
+        /// Returns how many pixels the content moved up, using blocks of <see cref="BlockHeight"/> rows that are found in only a few places of the
+        /// previous frame. Repeating content such as the lines of a table looks the same at many distances, but it hardly has such blocks.
+        /// Returns 0 when there are too few of them to tell.
+        /// </summary>
+        private int FindScrollOffsetFromBlocks(ulong[] previous, ulong[] current, out bool isCertain)
+        {
+            int columns = segmentsPerRow;
+            ulong[] previousBlocks = ReadBlocks(previous);
+            ulong[] currentBlocks = ReadBlocks(current);
+            Dictionary<ulong, (int Count, int First, int Second)> positions = new();
+
+            for (int i = 0; i < currentBlocks.Length; i++)
+            {
+                if (currentBlocks[i] != 0 && currentBlocks[i] != previousBlocks[i])
+                {
+                    positions.TryAdd(currentBlocks[i], default);
+                }
+            }
+
+            for (int i = 0; i < previousBlocks.Length; i++)
+            {
+                ref var position = ref CollectionsMarshal.GetValueRefOrNullRef(positions, previousBlocks[i]);
+
+                if (!Unsafe.IsNullRef(ref position))
+                {
+                    position = position.Count == 0 ? (1, i, 0) : (position.Count + 1, position.First, i);
+                }
+            }
+
+            int[] votes = new int[frameHeight];
+
+            for (int i = 0; i < currentBlocks.Length; i++)
+            {
+                if (currentBlocks[i] != 0 && currentBlocks[i] != previousBlocks[i] && positions[currentBlocks[i]] is { Count: 1 or 2 } position)
+                {
+                    votes[Math.Max(0, (position.First - i) / columns)]++;
+
+                    if (position.Count == 2)
+                    {
+                        votes[Math.Max(0, (position.Second - i) / columns)]++;
+                    }
+                }
+            }
+
+            votes[0] = 0;
+            int bestOffset = Array.IndexOf(votes, votes.Max());
+            int bestVotes = votes[bestOffset];
+            votes[bestOffset] = 0;
+
+            if (bestVotes < MinVotes || bestVotes < votes.Max() * 1.2)
+            {
+                isCertain = false;
+                return 0;
+            }
+
+            // When the page stands still, something animated may agree on a distance as well, but then there is far more detail that did not move.
+            isCertain = bestVotes >= current.Length / 500 && CountContradictions(previous, current, bestOffset) <= bestVotes * 20L;
+
+            return bestOffset;
+        }
+
+        /// <summary>Returns a value for every block of two segments by <see cref="BlockHeight"/> rows, or 0 where the block has little detail.</summary>
+        private ulong[] ReadBlocks(ulong[] segments)
+        {
+            int columns = segmentsPerRow;
+            ulong[] blocks = new ulong[Math.Max(0, (frameHeight - BlockHeight + 1) * columns)];
+
+            for (int i = 0; i < blocks.Length; i++)
+            {
+                int column = i % columns;
+                int next = column + 1 < columns ? 1 : 0;
+                ulong hash = (ulong)column + 1;
+                int changes = 0;
+
+                for (int row = 0; row < BlockHeight; row++)
+                {
+                    int segment = i + row * columns;
+                    hash = (hash ^ segments[segment]) * 1099511628211;
+                    hash ^= hash >> 32;
+                    hash = (hash ^ segments[segment + next]) * 1099511628211;
+                    hash ^= hash >> 32;
+
+                    if (row > 0 && (segments[segment] != segments[segment - columns] || segments[segment + next] != segments[segment + next - columns]))
+                    {
+                        changes++;
+                    }
+                }
+
+                blocks[i] = changes >= BlockHeight / 4 ? hash | 1 : 0;
+            }
+
+            return blocks;
+        }
+
+        /// <summary>
+        /// Counts the segments with detail that stayed in place although the content is assumed to have moved. What is already known to stay in place is left out.
+        /// </summary>
         private long CountContradictions(ulong[] previous, ulong[] current, int offset)
         {
             int columns = segmentsPerRow;
@@ -227,7 +348,7 @@ namespace ShareX.ScreenCaptureLib
 
             for (int i = columns; i < (frameHeight - offset) * columns; i++)
             {
-                if (current[i] == previous[i] && current[i] != current[i - columns] && current[i] != previous[i + offset * columns])
+                if (current[i] == previous[i] && !isOverlay[i] && current[i] != current[i - columns] && current[i] != previous[i + offset * columns])
                 {
                     count++;
                 }
@@ -243,12 +364,14 @@ namespace ShareX.ScreenCaptureLib
         private int FindSeam(ulong[] previous, ulong[] current, int offset)
         {
             int maxSeam = frameHeight - offset;
-            int defaultSeam = Math.Max(0, maxSeam - Math.Max(50, frameHeight / 10));
 
             if (!avoidOverlays)
             {
-                return defaultSeam;
+                return Math.Max(0, maxSeam - Math.Max(50, frameHeight / 10));
             }
+
+            // Toolbars are at the top and popups are usually at the bottom, so the middle is the best place until more is known.
+            int defaultSeam = maxSeam / 2;
 
             long[] overlaySum = GetOverlaySum(previous, current, offset);
             long[] cost = new long[maxSeam + 1];
@@ -268,7 +391,7 @@ namespace ShareX.ScreenCaptureLib
                 lowestCost = Math.Min(lowestCost, cost[seam]);
             }
 
-            long acceptedCost = lowestCost + comparedRows * segmentsPerRow / 1000;
+            long acceptedCost = lowestCost + comparedRows * segmentsPerRow * OverlayWeight / 1000;
 
             for (int distance = 0; distance <= maxSeam; distance++)
             {
@@ -292,29 +415,73 @@ namespace ShareX.ScreenCaptureLib
             int columns = segmentsPerRow;
             int distance = offset * columns;
             int[] overlay = new int[frameHeight];
-            bool[] isOverlay = new bool[current.Length];
 
-            // Content that scrolled was further down in the previous frame, and what was here before is now further up. A segment that is where it
-            // was, and is found in neither of those places, belongs to an overlay.
             for (int i = 0; i < current.Length; i++)
             {
-                bool hasAbove = i >= distance;
-                bool hasBelow = i + distance < current.Length;
+                if (current[i] != previous[i])
+                {
+                    stillFrames[i] = 0;
+                    isOverlay[i] = false;
+                    hasScrolled[i] = true;
+                }
+                else
+                {
+                    stillFrames[i] = (byte)Math.Min(stillFrames[i] + 1, BackgroundFrames);
 
-                isOverlay[i] = current[i] == previous[i] && (hasAbove || hasBelow) &&
-                    (!hasAbove || previous[i] != current[i - distance]) && (!hasBelow || current[i] != previous[i + distance]);
+                    // Content that scrolled was further down in the previous frame, and what was here before is now further up. A segment that is
+                    // where it was, and is found in neither of those places, belongs to an overlay for as long as it stays the same.
+                    bool hasAbove = i >= distance;
+                    bool hasBelow = i + distance < current.Length;
+
+                    isOverlay[i] |= (hasAbove || hasBelow) &&
+                        (!hasAbove || previous[i] != current[i - distance]) && (!hasBelow || current[i] != previous[i + distance]);
+                }
             }
 
             for (int i = 0; i < current.Length; i++)
             {
-                // A plain overlay that is taller than the distance is found in one of the places, so the other one is enough,
-                // unless that place is covered by an overlay itself.
-                if (isOverlay[i] || (current[i] == previous[i] &&
-                    ((i >= distance && previous[i] != current[i - distance] && !isOverlay[i - distance]) ||
-                    (i + distance < current.Length && current[i] != previous[i + distance] && !isOverlay[i + distance]))))
+                // Content was seen where the background is, so what stays in place there counts less than an overlay, which was never uncovered.
+                // A plain overlay looks the same further up or down, so what stays in place for some frames counts as well.
+                if (hasScrolled[i])
                 {
-                    overlay[i / columns]++;
+                    overlay[i / columns] += stillFrames[i] >= BackgroundFrames ? 1 : 0;
                 }
+                else if (stillFrames[i] >= OverlayFrames)
+                {
+                    overlay[i / columns] += OverlayWeight;
+                }
+                else if (isOverlay[i])
+                {
+                    // It may still turn out to be background.
+                    overlay[i / columns] += 1;
+                }
+            }
+
+            // A bar at the top or the bottom, such as a toolbar or the taskbar, hides everything, so avoid it more than a popup.
+            for (int y = 0; y < frameHeight && IsBar(y); y++)
+            {
+                overlay[y] = columns * OverlayWeight * BarWeight;
+            }
+
+            for (int y = frameHeight - 1; y >= 0 && IsBar(y); y--)
+            {
+                overlay[y] = columns * OverlayWeight * BarWeight;
+            }
+
+            // Something small in a bar may change, such as a clock.
+            bool IsBar(int y)
+            {
+                int changing = 0;
+
+                for (int i = y * columns; i < (y + 1) * columns; i++)
+                {
+                    if (hasScrolled[i] && stillFrames[i] < BackgroundFrames)
+                    {
+                        changing++;
+                    }
+                }
+
+                return changing <= columns / 25;
             }
 
             long[] sum = new long[frameHeight + 1];
@@ -360,11 +527,10 @@ namespace ShareX.ScreenCaptureLib
             return count;
         }
 
-        /// <summary>Reduces every row to one value for each segment. The sides are left out because of scroll bars and window borders.</summary>
+        /// <summary>Reduces every row to one value for each segment.</summary>
         private ulong[] ReadSegments(SKBitmap frame)
         {
-            int sideOffset = Math.Min(Math.Max(50, frameWidth / 20), frameWidth / 3);
-            int available = Math.Max(1, (frameWidth - sideOffset * 2) / SegmentWidth);
+            int available = Math.Max(1, frameWidth / SegmentWidth);
             segmentsPerRow = Math.Min(available, MaxSegmentsPerRow);
 
             ulong[] segments = new ulong[frameHeight * segmentsPerRow];
@@ -379,7 +545,7 @@ namespace ShareX.ScreenCaptureLib
 
                 for (int i = 0; i < segmentsPerRow; i++)
                 {
-                    int x = sideOffset + (int)((long)i * available / segmentsPerRow) * SegmentWidth;
+                    int x = (int)((long)i * available / segmentsPerRow) * SegmentWidth;
                     ulong hash = 14695981039346656037;
 
                     foreach (uint pixel in row.Slice(x, Math.Min(SegmentWidth, frameWidth - x)))

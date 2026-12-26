@@ -56,6 +56,9 @@ public sealed class ScrollingCaptureStitchingTests
         /// <summary>The number of the wheel event that the page does not react to, as if it was busy.</summary>
         public int IgnoredWheelEvent { get; init; }
 
+        /// <summary>Returns how far the page moves at the given wheel event, for pages that do not move the same distance every time.</summary>
+        public Func<int, int>? ScrollDistance { get; init; }
+
         public FeatureSupport KeyboardSupport => FeatureSupport.Supported;
         public FeatureSupport MouseWheelSupport => FeatureSupport.Supported;
         public FeatureSupport WindowScrollSupport => FeatureSupport.Supported;
@@ -68,7 +71,7 @@ public sealed class ScrollingCaptureStitchingTests
         {
             if (++wheelEvents != IgnoredWheelEvent)
             {
-                position = Math.Clamp(position - detents * WheelStep, 0, page.Height - ViewHeight);
+                position = Math.Clamp(position + (ScrollDistance?.Invoke(wheelEvents) ?? -detents * WheelStep), 0, page.Height - ViewHeight);
             }
 
             return true;
@@ -264,6 +267,64 @@ public sealed class ScrollingCaptureStitchingTests
             Assert.Equal(ScrollingCaptureStatus.Successful, status);
             Assert.Equal(PageHeight, result.Height);
             AssertSamePixels(page, result, 0, headerHeight, contentWidth, PageHeight);
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public async Task BarsStayOutOfTheContentWhenTheScrollDistanceVaries(int seed)
+    {
+        const int contentWidth = 220, headerHeight = 50, taskbarHeight = 30;
+        Random random = new Random(seed);
+        using SKBitmap page = CreateTextPage();
+        using SKBitmap background = new SKBitmap(new SKImageInfo(ViewWidth - contentWidth, ViewHeight, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using SKPaint barPaint = new SKPaint { Color = HeaderColor };
+
+        // A picture with plain and detailed bands, so the amount of content that stays in place is very different from row to row.
+        using (SKCanvas canvas = new SKCanvas(background))
+        using (SKPaint paint = new SKPaint())
+        {
+            canvas.Clear(SKColors.DarkSlateGray);
+
+            for (int y = 0, height; y < ViewHeight; y += height)
+            {
+                height = random.Next(10, 80);
+                int left = random.Next(3) == 0 ? background.Width : random.Next(background.Width);
+
+                for (int row = y; row < y + height; row++)
+                {
+                    for (int x = left; x < background.Width; x += 12)
+                    {
+                        paint.Color = new SKColor((uint)random.Next() | 0xFF000000);
+                        canvas.DrawRect(x, row, 12, 1, paint);
+                    }
+                }
+            }
+        }
+
+        int[] distances = Enumerable.Range(0, 100).Select(_ => random.Next(20, 300)).ToArray();
+
+        var (status, result) = await CaptureAsync(new PageHost(page)
+        {
+            ScrollDistance = wheelEvent => distances[wheelEvent],
+            DrawOver = (canvas, _, _) =>
+            {
+                canvas.DrawBitmap(background, contentWidth, 0);
+                canvas.DrawRect(0, 0, ViewWidth, headerHeight, barPaint);
+                canvas.DrawRect(0, ViewHeight - taskbarHeight, ViewWidth, taskbarHeight, barPaint);
+            }
+        });
+
+        using (result)
+        {
+            Assert.Equal(ScrollingCaptureStatus.Successful, status);
+            Assert.Equal(PageHeight, result.Height);
+            AssertSamePixels(page, result, 0, headerHeight, contentWidth, PageHeight - taskbarHeight);
         }
     }
 
