@@ -28,6 +28,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using Bitmap = SkiaSharp.SKBitmap;
 using Image = SkiaSharp.SKBitmap;
 using ImageFormat = SkiaSharp.SKEncodedImageFormat;
@@ -38,6 +39,8 @@ namespace ShareX.HelpersLib
     {
         public const string FORMAT_PNG = "PNG";
         public const string FORMAT_17 = "Format17";
+
+        private const long LargeImagePixels = 8_000_000;
 
         public static bool Clear()
         {
@@ -69,11 +72,28 @@ namespace ShareX.HelpersLib
             if (img == null) return false;
             try
             {
-                using MemoryStream png = new();
-                img.Save(png, ImageFormat.Png);
-                return AvaloniaClipboard.SetImage(png.ToArray(), OperatingSystem.IsWindows() ? CreateDib(img) : null, CreateImageHtml(fileName));
+                byte[] png = null, dib = null;
+                Parallel.Invoke(() => png = CreatePng(img), () => dib = OperatingSystem.IsWindows() ? CreateDib(img) : null);
+                return AvaloniaClipboard.SetImage(png, dib, CreateImageHtml(fileName));
             }
             catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy image failed."); return false; }
+        }
+
+        private static byte[] CreatePng(Image img)
+        {
+            using MemoryStream png = new();
+
+            if ((long)img.Width * img.Height < LargeImagePixels)
+            {
+                img.Save(png, ImageFormat.Png);
+            }
+            else
+            {
+                // The strongest compression takes seconds for a large image such as a scrolling capture, and the image can only be pasted after that.
+                SkiaImageHelpers.SavePNG(img, png, PNGBitDepth.Default, long.MaxValue, new SkiaSharp.SKPngEncoderOptions(SkiaSharp.SKPngEncoderFilterFlags.Sub, 1));
+            }
+
+            return png.ToArray();
         }
 
         private static string CreateImageHtml(string fileName)

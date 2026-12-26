@@ -292,7 +292,7 @@ public static partial class SkiaImageHelpers
         data.SaveTo(stream);
     }
 
-    public static void SaveBMP(SKBitmap bitmap, Stream stream, BMPBitDepth depth = BMPBitDepth.Bit24)
+    public static unsafe void SaveBMP(SKBitmap bitmap, Stream stream, BMPBitDepth depth = BMPBitDepth.Bit24)
     {
         bool alpha = depth == BMPBitDepth.Bit32 || depth == BMPBitDepth.Automatic &&
             bitmap.AlphaType != SKAlphaType.Opaque && IsImageTransparent(bitmap);
@@ -317,10 +317,10 @@ public static partial class SkiaImageHelpers
         byte[] row = new byte[stride];
         for (int y = bitmap.Height - 1; y >= 0; y--)
         {
-            for (int x = 0; x < bitmap.Width; x++)
+            ReadOnlySpan<ColorBgra> source = new((ColorBgra*)pixels.Pointer + (long)y * bitmap.Width, bitmap.Width);
+            for (int x = 0, offset = 0; x < source.Length; x++, offset += bytesPerPixel)
             {
-                ColorBgra color = pixels.GetPixel(x, y);
-                int offset = x * bytesPerPixel;
+                ColorBgra color = source[x];
                 row[offset] = color.Blue; row[offset + 1] = color.Green; row[offset + 2] = color.Red;
                 if (alpha) row[offset + 3] = color.Alpha;
             }
