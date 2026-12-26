@@ -63,10 +63,15 @@ namespace ShareX.ScreenCaptureLib
         private const int OverlayPadding = 16;
         private const int OverlayFrames = 4;
         private const int BackgroundFrames = 10;
-        private const int OverlayWeight = 8;
+        private const int OverlayWeight = 480;
+        private const int PossibleOverlayWeight = 120;
+        private const int BackgroundWeight = 4;
+        private const int ChangedWeight = 2;
+        private const int DistanceWeight = 6;
         private const int BarWeight = 8;
 
         private ulong[] previousSegments = [];
+        private ulong[] resultSegments = [];
         private byte[] stillFrames = [];
         private bool[] isOverlay = [];
         private bool[] hasScrolled = [];
@@ -84,6 +89,7 @@ namespace ShareX.ScreenCaptureLib
             lastSeam = 0;
             consecutiveGuesses = 0;
             previousSegments = ReadSegments(frame);
+            resultSegments = (ulong[])previousSegments.Clone();
             stillFrames = new byte[previousSegments.Length];
             isOverlay = new bool[previousSegments.Length];
             hasScrolled = new bool[previousSegments.Length];
@@ -140,6 +146,11 @@ namespace ShareX.ScreenCaptureLib
                 canvas.DrawBitmap(frame, SKRect.Create(0, seam, frameWidth, frameHeight - seam),
                     SKRect.Create(0, resultRows, frameWidth, frameHeight - seam), paint);
             }
+
+            // Keep track of what the last rows of the result show, which is not always the previous frame.
+            int seamSegment = seam * segmentsPerRow;
+            resultSegments.AsSpan(offset * segmentsPerRow, seamSegment).CopyTo(resultSegments);
+            segments.AsSpan(seamSegment).CopyTo(resultSegments.AsSpan(seamSegment));
 
             previousSegments = segments;
             lastOffset = offset;
@@ -360,6 +371,7 @@ namespace ShareX.ScreenCaptureLib
         /// <summary>
         /// Returns the first row of the new frame to use. Rows below the seam are replaced by the next frame, except for the first
         /// <paramref name="offset"/> rows which stay in the result, so the seam is placed where those rows are not covered by an overlay.
+        /// Of those seams, one next to content that is the same in the result is preferred, because a video would be cut in two.
         /// </summary>
         private int FindSeam(ulong[] previous, ulong[] current, int offset)
         {
@@ -374,8 +386,9 @@ namespace ShareX.ScreenCaptureLib
             int defaultSeam = maxSeam / 2;
 
             long[] overlaySum = GetOverlaySum(previous, current, offset);
-            long[] cost = new long[maxSeam + 1];
-            long lowestCost = long.MaxValue;
+            int[] changedSegments = GetChangedSegments(previous, current, offset);
+            int bestSeam = defaultSeam;
+            double lowestCost = double.MaxValue;
 
             // A higher seam keeps fewer rows of the previous frame, so the seams are only comparable over the same number of rows of the result:
             // the rows of the previous frame down to the seam, and after them the rows that every later frame adds at this seam.
@@ -386,27 +399,47 @@ namespace ShareX.ScreenCaptureLib
                 int end = seam + offset;
                 long previousOverlay = overlaySum[end] - overlaySum[lastSeam];
                 long addedOverlay = overlaySum[end] - overlaySum[seam];
+                double overlay = previousOverlay + (double)addedOverlay * (comparedRows - (end - lastSeam)) / offset;
+                int changed = 0;
 
-                cost[seam] = previousOverlay + addedOverlay * (comparedRows - (end - lastSeam)) / offset;
-                lowestCost = Math.Min(lowestCost, cost[seam]);
+                for (int y = Math.Max(0, seam - OverlayPadding); y < Math.Min(maxSeam, seam + OverlayPadding); y++)
+                {
+                    changed = Math.Max(changed, changedSegments[y]);
+                }
+
+                // The seam is moved further to avoid cutting something wide than something small, and overlays count by how much of them each frame adds.
+                // Close to the top or the bottom there may be an overlay that is not known yet, so a long distance costs more.
+                double distance = Math.Abs(seam - defaultSeam);
+                double cost = distance + distance * distance * DistanceWeight / frameHeight + (overlay / comparedRows * offset + (double)changed * ChangedWeight * frameHeight) / segmentsPerRow;
+
+                if (cost < lowestCost)
+                {
+                    lowestCost = cost;
+                    bestSeam = seam;
+                }
             }
 
-            long acceptedCost = lowestCost + comparedRows * segmentsPerRow * OverlayWeight / 1000;
+            return bestSeam;
+        }
 
-            for (int distance = 0; distance <= maxSeam; distance++)
+        /// <summary>
+        /// Counts, by row, the segments that differ from the same content in the result, such as in a video. What stays in place is left out.
+        /// </summary>
+        private int[] GetChangedSegments(ulong[] previous, ulong[] current, int offset)
+        {
+            int columns = segmentsPerRow;
+            int distance = offset * columns;
+            int[] changed = new int[frameHeight - offset];
+
+            for (int i = 0; i < changed.Length * columns; i++)
             {
-                if (defaultSeam - distance >= 0 && cost[defaultSeam - distance] <= acceptedCost)
+                if (current[i] != resultSegments[i + distance] && current[i] != previous[i])
                 {
-                    return defaultSeam - distance;
-                }
-
-                if (defaultSeam + distance <= maxSeam && cost[defaultSeam + distance] <= acceptedCost)
-                {
-                    return defaultSeam + distance;
+                    changed[i / columns]++;
                 }
             }
 
-            return defaultSeam;
+            return changed;
         }
 
         /// <summary>Returns the running total, by row, of segments that belong to something that does not scroll with the content.</summary>
@@ -444,7 +477,7 @@ namespace ShareX.ScreenCaptureLib
                 // A plain overlay looks the same further up or down, so what stays in place for some frames counts as well.
                 if (hasScrolled[i])
                 {
-                    overlay[i / columns] += stillFrames[i] >= BackgroundFrames ? 1 : 0;
+                    overlay[i / columns] += stillFrames[i] >= BackgroundFrames ? BackgroundWeight : 0;
                 }
                 else if (stillFrames[i] >= OverlayFrames)
                 {
@@ -453,7 +486,7 @@ namespace ShareX.ScreenCaptureLib
                 else if (isOverlay[i])
                 {
                     // It may still turn out to be background.
-                    overlay[i / columns] += 1;
+                    overlay[i / columns] += PossibleOverlayWeight;
                 }
             }
 

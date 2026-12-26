@@ -365,6 +365,44 @@ public sealed class ScrollingCaptureStitchingTests
     }
 
     [Fact]
+    public async Task MovingPicturesAreNotCutInTwo()
+    {
+        const int left = 60, width = 260, height = 150;
+        int[] tops = [150, 560, 800, 1210, 1660, 2050];
+        using SKBitmap page = CreateTextPage();
+
+        var (status, result) = await CaptureAsync(new PageHost(page)
+        {
+            DrawOver = (canvas, position, capture) =>
+            {
+                using SKPaint paint = new SKPaint();
+
+                foreach (int top in tops)
+                {
+                    for (int row = 0; row < height; row++)
+                    {
+                        // Red tells which capture the row comes from.
+                        paint.Color = new SKColor((byte)capture, (byte)(row * 7), 128);
+                        canvas.DrawRect(left, top + row - position, width, 1, paint);
+                    }
+                }
+            }
+        });
+
+        using (result)
+        {
+            Assert.Equal(ScrollingCaptureStatus.Successful, status);
+            Assert.Equal(PageHeight, result.Height);
+            AssertSamePixels(page, result, left + width, 0, ViewWidth, PageHeight);
+
+            foreach (int top in tops)
+            {
+                Assert.Single(Enumerable.Range(top, height).Select(y => result.GetPixel(left, y).Red).Distinct());
+            }
+        }
+    }
+
+    [Fact]
     public async Task PageThatStandsStillForAMomentIsCapturedToTheEnd()
     {
         using SKBitmap page = CreateTextPage();
